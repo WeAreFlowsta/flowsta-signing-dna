@@ -30,7 +30,7 @@ use hdi::prelude::*;
 pub struct CarriedFrom {
     /// The agent that authored the record on the previous network.
     pub original_author: AgentPubKey,
-    /// The action's timestamp there (Unix ms).
+    /// The action's timestamp there (microseconds since the Unix epoch).
     pub original_timestamp: i64,
     /// The record's action hash there (the key of `CarriedIndex`).
     pub original_action_hash: ActionHash,
