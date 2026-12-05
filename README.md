@@ -54,6 +54,8 @@ Output: `workdir/flowsta_signing_v1_4_happ.happ`
 
 | Version | Status | Changes |
 |---------|--------|---------|
+| v1.7 | 🔧 Being built (Holochain 0.7.1) | v1.6 plus **seals**: a public record that an identity sealed something at a time, showing neither what nor with whom (`Seal`: 32 bytes that say nothing by themselves, a signature over a labeled statement, and the writing device's certificate, so a seal proves whose it is by itself). Records carried from v1.6 bring their originals, and the proof inside an original that was itself a carried copy is checked down to the record's first author. |
+| v1.6 | ✅ Current (Holochain 0.7.1) | The write rules every peer checks: a carried record brings its original exactly as its author signed it; a revocation is its signature's signer's; only a thumbnail is updated, by its author; nothing is deleted and no link is removed; every link is filed by its record's author. |
 | v1.5 | 🔧 Built (Holochain 0.7.1; ships with the Vault 1.7.0 line) | The 0.7 generation of v1.4: validation on the 0.7 action model; `carried_from` on signatures, revocations and thumbnails (original author, time, action hash, signed action, witness) with `carry_signature` / `carry_revocation` / `carry_thumbnail` / `get_carried`, so the public record moves between networks without its authors. Sweettest in `v1.5/tests` (two conductors, a carried signature with its embedded proof). |
 | v1.4 | ✅ Current (Holochain 0.6.1) | Cross-conductor thumbnails + webhook support |
 | v1.3 | ⚠️ Deprecated | Thumbnails + metadata extensions |

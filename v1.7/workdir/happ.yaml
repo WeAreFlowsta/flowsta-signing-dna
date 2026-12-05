@@ -1,0 +1,12 @@
+---
+manifest_version: "0"
+name: flowsta_signing_v1_7_happ
+description: "Flowsta Signing DNA v1.7 - seals, and records carried from v1.6 with every original checked"
+roles:
+  - name: flowsta_signing_v1_7
+    provisioning:
+      strategy: create
+      deferred: false
+    dna:
+      path: flowsta_signing_v1_7.dna
+      clone_limit: 0
