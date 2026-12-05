@@ -98,3 +98,99 @@ pub fn update_thumbnail(input: ThumbnailUpdateInput) -> ExternResult<ActionHash>
     let thumbnail = SignatureThumbnail { signature_action: input.signature_action, thumbnail: "data:image/png;base64,Zm9yZ2Vk".into(), updated_at: now_ms()?, carried_from: None };
     update_entry(input.thumbnail_action, &EntryZomes::IntegritySigning(EntryTypes::SignatureThumbnail(thumbnail)))
 }
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct ForgedSealInput {
+    pub root: Vec<u8>,
+    /// The identity the seal claims (the caller's own key, or someone else's).
+    pub identity: AgentPubKey,
+    /// Which forgery: see `forge_seal`.
+    pub how: String,
+}
+
+/// A seal the real coordinator would never write. `how`:
+/// - `valid`: a true seal by the caller for itself (shows the others fail
+///   for their own reason, not because this zome cannot write a seal);
+/// - `bare_root`: signed over the root's bytes, not the labeled statement;
+/// - `for_another`: names someone else's identity, with no certificate;
+/// - `own_certificate`: names someone else's identity, with a certificate
+///   the caller signed itself;
+/// - `no_sign`: a certificate that does not let the device sign;
+/// - `old`: dated an hour before the record;
+/// - `short_root`: a root of 31 bytes;
+/// - `carried`: marked as carried from another network.
+#[hdk_extern]
+pub fn forge_seal(input: ForgedSealInput) -> ExternResult<ActionHash> {
+    let me = agent_info()?.agent_initial_pubkey;
+    let mut sealed_at = now_ms()?;
+    if input.how == "old" {
+        sealed_at -= 60 * 60 * 1000;
+    }
+    let statement = seal_statement(&input.root, &input.identity, sealed_at);
+    let signature = match input.how.as_str() {
+        "bare_root" => sign_raw(me.clone(), input.root.clone())?,
+        _ => sign_raw(me.clone(), statement.into_bytes())?,
+    };
+    let certificate = match input.how.as_str() {
+        "own_certificate" | "no_sign" => {
+            let mut certificate = SealCertificate {
+                install_id: "forged".into(),
+                capabilities: if input.how == "no_sign" { "login,read".into() } else { "approve,login,read,sign".into() },
+                issued_at: sealed_at as u64,
+                identity_signature: Vec::new(),
+                more: None,
+            };
+            let registered = register_statement(&input.identity, &me, &certificate);
+            certificate.identity_signature = sign_raw(me.clone(), registered.into_bytes())?.0.to_vec();
+            Some(certificate)
+        }
+        _ => None,
+    };
+    let carried_from = match input.how.as_str() {
+        "carried" => Some(CarriedFrom {
+            original_dna: "1.6".into(),
+            original_action_hash: ActionHash::from_raw_36(vec![7; 36]),
+            original_author: me.clone(),
+            original_timestamp: Timestamp::from_micros(sealed_at * 1000),
+            original_action: Vec::new(),
+            original_signature: signature.clone(),
+            original_entry: Vec::new(),
+            witness: me.clone(),
+            certificate: None,
+        }),
+        _ => None,
+    };
+    let seal = Seal { root: input.root.clone(), identity: input.identity, sealed_at, signature: signature.0.to_vec(), certificate, carried_from };
+    let hash = create_entry(&EntryZomes::IntegritySigning(EntryTypes::Seal(seal)))?;
+    if input.how == "valid" {
+        create_link(file_hash_base(&input.root), hash.clone(), LinkTypes::SealRootToSeal, ())?;
+    }
+    Ok(hash)
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct SealLinkInput {
+    pub root: Vec<u8>,
+    pub seal_action: ActionHash,
+}
+
+/// File a seal under a root (someone else's seal, or a root it does not name).
+#[hdk_extern]
+pub fn link_seal(input: SealLinkInput) -> ExternResult<ActionHash> {
+    create_link(file_hash_base(&input.root), input.seal_action, LinkTypes::SealRootToSeal, ())
+}
+
+/// Replace a seal by updating it.
+#[hdk_extern]
+pub fn update_seal(input: SealLinkInput) -> ExternResult<ActionHash> {
+    let me = agent_info()?.agent_initial_pubkey;
+    let sealed_at = now_ms()?;
+    let signature = sign_raw(me.clone(), seal_statement(&input.root, &me, sealed_at).into_bytes())?;
+    let seal = Seal { root: input.root, identity: me, sealed_at, signature: signature.0.to_vec(), certificate: None, carried_from: None };
+    update_entry(input.seal_action, &EntryZomes::IntegritySigning(EntryTypes::Seal(seal)))
+}
+
+#[hdk_extern]
+pub fn remove_seal_links(root: Vec<u8>) -> ExternResult<u32> {
+    remove_all(file_hash_base(&root).into(), LinkTypes::SealRootToSeal)
+}

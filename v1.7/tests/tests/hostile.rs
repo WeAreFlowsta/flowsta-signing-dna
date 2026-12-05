@@ -8,7 +8,7 @@
 
 use holochain::prelude::*;
 use holochain::sweettest::*;
-use signing_coordinator::{SetThumbnailInput, SignAndCreateInput};
+use signing_coordinator::{SealInput, SetThumbnailInput, SignAndCreateInput};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -94,4 +94,71 @@ async fn a_strangers_writes_are_refused() {
     let r: Result<u32, _> = conductor.call_fallible(&mh, "remove_file_links", vec![7u8; 32]).await;
     let e = format!("{:?}", r.expect_err("remove_file_links"));
     assert!(e.contains("never removed"), "remove_file_links: {e}");
+}
+
+#[derive(serde::Serialize, Debug)]
+struct ForgedSealInput {
+    root: Vec<u8>,
+    identity: AgentPubKey,
+    how: String,
+}
+
+#[derive(serde::Serialize, Debug)]
+struct SealLinkInput {
+    root: Vec<u8>,
+    seal_action: ActionHash,
+}
+
+/// Seals a stranger tries with a coordinator of their own. Each is refused
+/// for its own reason; a true seal written the same way is accepted, so the
+/// refusals are the rules' and not the test zome's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_strangers_seals_are_refused() {
+    let ours = dna_with(&[(ZOME, "signing_coordinator.wasm")]).await;
+    let hostile = dna_with(&[(ZOME, "signing_coordinator.wasm"), ("hostile", "signing_hostile_test.wasm")]).await;
+    let mut conductor = SweetConductor::standard().await;
+    let alice = conductor.setup_app("alice", [&ours]).await.unwrap().into_cells().remove(0);
+    let mallory = conductor.setup_app("mallory", [&hostile]).await.unwrap().into_cells().remove(0);
+    let (az, mz, mh) = (alice.zome(ZOME), mallory.zome(ZOME), mallory.zome("hostile"));
+    let (alice_key, mallory_key) = (alice.agent_pubkey().clone(), mallory.agent_pubkey().clone());
+    let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+
+    let alices_root = vec![5u8; 32];
+    let alices: ActionHash = conductor.call(&az, "seal", SealInput { root: alices_root.clone(), identity: alice_key.clone(), sealed_at: now(), certificate: None }).await;
+
+    let forge = |how: &str, identity: &AgentPubKey, root: Vec<u8>| ForgedSealInput { root, identity: identity.clone(), how: how.into() };
+    let valid: ActionHash = conductor.call(&mh, "forge_seal", forge("valid", &mallory_key, vec![6u8; 32])).await;
+
+    async fn refused<I: serde::Serialize + std::fmt::Debug>(conductor: &SweetConductor, zome: &SweetZome, f: &str, input: I, expect: &str) {
+        let what = format!("{f} {input:?}");
+        let r: Result<ActionHash, _> = conductor.call_fallible(zome, f, input).await;
+        let e = format!("{:?}", r.expect_err(&what));
+        assert!(e.contains(expect), "{what}: expected \"{expect}\", got {e}");
+    }
+    refused(&conductor, &mh, "forge_seal", forge("bare_root", &mallory_key, vec![6u8; 32]), "over the seal's statement").await;
+    refused(&conductor, &mh, "forge_seal", forge("for_another", &alice_key, vec![6u8; 32]), "carries the device's certificate").await;
+    refused(&conductor, &mh, "forge_seal", forge("own_certificate", &alice_key, vec![6u8; 32]), "not signed by the identity, for this device").await;
+    refused(&conductor, &mh, "forge_seal", forge("no_sign", &alice_key, vec![6u8; 32]), "does not let the device sign").await;
+    refused(&conductor, &mh, "forge_seal", forge("old", &mallory_key, vec![6u8; 32]), "within ten minutes").await;
+    refused(&conductor, &mh, "forge_seal", forge("short_root", &mallory_key, vec![6u8; 31]), "exactly 32 bytes").await;
+    refused(&conductor, &mh, "forge_seal", forge("carried", &mallory_key, vec![6u8; 32]), "not carried on this version").await;
+
+    // Alice's seal filed again by a stranger, under its own root or another.
+    refused(&conductor, &mh, "link_seal", SealLinkInput { root: alices_root.clone(), seal_action: alices.clone() }, "filed by its own author").await;
+    refused(&conductor, &mh, "link_seal", SealLinkInput { root: vec![4u8; 32], seal_action: alices.clone() }, "filed by its own author").await;
+    // The stranger's own true seal filed under a root it does not name (Alice's).
+    refused(&conductor, &mh, "link_seal", SealLinkInput { root: alices_root.clone(), seal_action: valid.clone() }, "from the base its record names").await;
+    // A seal is not replaced, not deleted, and its link is not removed.
+    refused(&conductor, &mh, "update_seal", SealLinkInput { root: vec![6u8; 32], seal_action: valid.clone() }, "Only a thumbnail is updated").await;
+    refused(&conductor, &mh, "update_seal", SealLinkInput { root: alices_root.clone(), seal_action: alices.clone() }, "Only a thumbnail is updated").await;
+    refused(&conductor, &mh, "delete_record", alices.clone(), "never deleted").await;
+    let r: Result<u32, _> = conductor.call_fallible(&mh, "remove_seal_links", alices_root.clone()).await;
+    let e = format!("{:?}", r.expect_err("remove_seal_links"));
+    assert!(e.contains("never removed"), "remove_seal_links: {e}");
+
+    // After all of it a reader finds Alice's seal under her root, alone and hers.
+    let found: Vec<Record> = conductor.call(&mz, "get_seals_for_root", alices_root.clone()).await;
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].action().author(), &alice_key);
+    assert_eq!(found[0].action_address(), &alices);
 }
