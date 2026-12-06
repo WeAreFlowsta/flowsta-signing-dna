@@ -262,3 +262,21 @@ pub fn link_as(input: (Vec<u8>, Option<ActionHash>, ActionHash, String)) -> Exte
         _ => create_link(base.ok_or(wasm_error!("no base"))?, target, LinkTypes::SignatureToThumbnail, ()),
     }
 }
+
+/// A held record as given, whatever it says.
+#[hdk_extern]
+pub fn write_held(held: Held) -> ExternResult<ActionHash> {
+    create_entry(&EntryZomes::IntegritySigning(EntryTypes::Held(held)))
+}
+
+/// Point any record at any other as a held record that lists it.
+#[hdk_extern]
+pub fn link_held(input: (ActionHash, ActionHash)) -> ExternResult<ActionHash> {
+    create_link(input.0, input.1, LinkTypes::RecordToHeld, ())
+}
+
+/// Replace a held record by updating it.
+#[hdk_extern]
+pub fn update_held(input: (ActionHash, Held)) -> ExternResult<ActionHash> {
+    update_entry(input.0, &EntryZomes::IntegritySigning(EntryTypes::Held(input.1)))
+}

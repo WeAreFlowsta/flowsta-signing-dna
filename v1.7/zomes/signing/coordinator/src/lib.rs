@@ -502,6 +502,62 @@ pub fn get_seals_for_root(root: Vec<u8>) -> ExternResult<Vec<Record>> {
         .collect())
 }
 
+// ── Held ────────────────────────────────────────────────────────────
+
+/// Write this agent's word that it holds these records now. Each is read
+/// first, so the word is only given for a record this agent has and finds
+/// valid. Records are listed in order, each once.
+#[hdk_extern]
+pub fn hold(records: Vec<ActionHash>) -> ExternResult<ActionHash> {
+    let mut records = records;
+    records.sort();
+    records.dedup();
+    if records.is_empty() || records.len() > HELD_MAX {
+        return Err(wasm_error!(format!("hold takes 1 to {HELD_MAX} records")));
+    }
+    for hash in &records {
+        if get(hash.clone(), GetOptions::default())?.is_none() {
+            return Err(wasm_error!("a record to hold is not held here"));
+        }
+    }
+    let held = Held { held_at: sys_time()?.as_millis(), records };
+    create_entry(&EntryZomes::IntegritySigning(EntryTypes::Held(held)))
+}
+
+/// The most held records one lookup returns.
+const HELD_READ_MAX: usize = 64;
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct FileHeldInput {
+    pub record: ActionHash,
+    pub held: ActionHash,
+}
+
+/// Point a record at a held record that lists it, so a reader finds it.
+#[hdk_extern]
+pub fn file_held(input: FileHeldInput) -> ExternResult<ActionHash> {
+    create_link(input.record, input.held, LinkTypes::RecordToHeld, ())
+}
+
+/// The held records that list a record: who says they held it, and by when.
+/// Whose word counts is the reader's to decide.
+#[hdk_extern]
+pub fn get_held_for_record(record: ActionHash) -> ExternResult<Vec<Record>> {
+    let records = kept_targets(record.clone(), LinkTypes::RecordToHeld, GetStrategy::default(), GetOptions::default())?;
+    let mut seen = Vec::new();
+    Ok(records
+        .into_iter()
+        .filter(|r| typed::<Held>(r, UnitEntryTypes::Held).ok().flatten().is_some_and(|held| held.records.contains(&record)))
+        // The same held record linked more than once is one word.
+        .filter(|r| {
+            let new = !seen.contains(r.action_address());
+            seen.push(r.action_address().clone());
+            new
+        })
+        .take(HELD_READ_MAX)
+        .collect())
+}
+
 /// The seals this agent wrote, from its own chain (a local read).
 #[hdk_extern]
 pub fn get_my_seals(_: ()) -> ExternResult<Vec<Record>> {

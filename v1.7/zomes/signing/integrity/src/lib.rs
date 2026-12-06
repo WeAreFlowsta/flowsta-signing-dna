@@ -1,6 +1,6 @@
 //! Flowsta Signing DNA v1.7 - integrity zome.
 //!
-//! v1.6's records, links and write rules, and two things more:
+//! v1.6's records, links and write rules, and three things more:
 //!
 //!   - a **seal**: a public record that an identity sealed something at a
 //!     time, showing neither what nor with whom. What is sealed is 32 bytes
@@ -11,7 +11,12 @@
 //!     itself;
 //!   - a record carried from v1.6 brings its original like any other, and
 //!     when that original was itself a carried copy, the proof inside it is
-//!     checked too, down to the record's first author.
+//!     checked too, down to the record's first author;
+//!   - a **held** record: a peer's word that it holds a list of records at
+//!     a time. A signature's or a seal's own time is its writer's clock, and
+//!     no rule can check it. A `Held` is written by someone else, with the
+//!     time of their clock, so it shows those records existed no later than
+//!     that. Anyone may write one; whose word counts is the reader's choice.
 //!
 //! The rules a peer checks before it holds a write:
 //!
@@ -38,7 +43,10 @@
 //!     names;
 //!   - a seal is signed by the agent that writes it, over the seal's
 //!     statement; written by a device, it carries a certificate the identity
-//!     signed for that device, which lets the device sign.
+//!     signed for that device, which lets the device sign;
+//!   - a held record lists 1 to 512 records, in order and once each, with a
+//!     time within ten minutes of its own record's; anyone links a record
+//!     to a held record that lists it.
 //!
 //! Validation is written for the 0.7 action model (`FlatOp`, `TypedAction`).
 use hdi::prelude::*;
@@ -228,6 +236,25 @@ pub struct SealCertificate {
     pub more: Option<Vec<u8>>,
 }
 
+// ── Held ─────────────────────────────────────────────────────────────
+
+/// A peer's word that it holds these records at this time. The time is the
+/// writer's own clock (within ten minutes of this record's own time), so for
+/// every record listed it is someone else's clock than its signer's.
+#[hdk_entry_helper]
+#[derive(Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Held {
+    /// Unix timestamp in milliseconds, within ten minutes of the record's own time.
+    pub held_at: i64,
+    /// The action hashes of the records held: 1 to `HELD_MAX`, in ascending
+    /// order, each once.
+    pub records: Vec<ActionHash>,
+}
+
+/// The most records one `Held` lists.
+pub const HELD_MAX: usize = 512;
+
 /// A seal's time may differ from its record's own time by this much.
 pub const SEAL_CLOCK_MS: i64 = 10 * 60 * 1000;
 /// A certificate may be dated this long after what it certifies.
@@ -407,6 +434,7 @@ pub enum EntryTypes {
     RevocationEntry(RevocationEntry),
     SignatureThumbnail(SignatureThumbnail),
     Seal(Seal),
+    Held(Held),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -428,6 +456,8 @@ pub enum LinkTypes {
     CarriedIndex,
     /// v1.7: a seal's root (as `file_hash_base`) -> its Seal ActionHash
     SealRootToSeal,
+    /// v1.7: a record's ActionHash -> a Held ActionHash that lists it
+    RecordToHeld,
 }
 
 /// The link base a carried record is indexed under: the old action hash's
@@ -739,6 +769,7 @@ fn validate_created(entry: &EntryTypes, author: &AgentPubKey, at: Timestamp) -> 
         EntryTypes::RevocationEntry(entry) => validate_revocation_entry(entry, author),
         EntryTypes::SignatureThumbnail(entry) => validate_signature_thumbnail(entry, author),
         EntryTypes::Seal(entry) => validate_seal(entry, author, at),
+        EntryTypes::Held(entry) => validate_held(entry, at),
     }
 }
 
@@ -995,6 +1026,21 @@ fn validate_seal(entry: &Seal, author: &AgentPubKey, at: Timestamp) -> ExternRes
     Ok(ValidateCallbackResult::Valid)
 }
 
+/// A Held: 1 to `HELD_MAX` records, ascending and each once, and a time
+/// within ten minutes of the record's own.
+fn validate_held(entry: &Held, at: Timestamp) -> ExternResult<ValidateCallbackResult> {
+    if entry.records.is_empty() || entry.records.len() > HELD_MAX {
+        return invalid(format!("a held record lists 1 to {HELD_MAX} records"));
+    }
+    if !entry.records.windows(2).all(|pair| pair[0] < pair[1]) {
+        return invalid("a held record lists its records in ascending order, each once");
+    }
+    if entry.held_at <= 0 || (entry.held_at - at.as_micros() / 1000).abs() > SEAL_CLOCK_MS {
+        return invalid("held_at must be within ten minutes of the record's own time");
+    }
+    Ok(ValidateCallbackResult::Valid)
+}
+
 /// The base a file hash's links start from (the coordinator's
 /// `hash_to_36_bytes`).
 pub fn file_hash_base(file_hash: &[u8]) -> ExternalHash {
@@ -1023,6 +1069,12 @@ fn validate_create_link(link_type: &LinkTypes, base: &AnyLinkableHash, target: &
         return invalid("A link here points at a record");
     };
     let record = must_get_valid_record(target)?;
+    // Anyone points a record at a held record that lists it: the link says
+    // nothing the held record does not.
+    if matches!(link_type, LinkTypes::RecordToHeld) {
+        let listed = typed::<Held>(&record, UnitEntryTypes::Held)?.is_some_and(|held| held.records.iter().any(|r| *base == AnyLinkableHash::from(r.clone())));
+        return if listed { Ok(ValidateCallbackResult::Valid) } else { invalid("A record is linked to a held record that lists it") };
+    }
     if record.action().author() != author {
         return invalid("A record is filed by its own author");
     }
@@ -1045,6 +1097,8 @@ fn validate_create_link(link_type: &LinkTypes, base: &AnyLinkableHash, target: &
             };
             carried.is_some_and(|c| from(carried_base(&c.original_action_hash).into()))
         }
+        // Decided above.
+        LinkTypes::RecordToHeld => false,
     };
     if ok {
         Ok(ValidateCallbackResult::Valid)

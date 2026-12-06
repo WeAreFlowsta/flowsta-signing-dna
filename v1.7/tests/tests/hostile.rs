@@ -205,3 +205,58 @@ async fn nobody_is_made_the_signer_of_a_file_by_a_record_of_another_kind() {
     let history: Vec<Record> = conductor.call(&az, "get_signatures_for_agent", alice_key.clone()).await;
     assert!(history.is_empty(), "alice's history holds a record she never wrote");
 }
+
+/// A held record is a peer's word that it holds records at a time, by its
+/// own clock. Anyone writes one and anyone links a record to one that
+/// lists it; nothing else passes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_held_record_says_only_what_its_writer_held_and_when() {
+    use signing_coordinator::FileHeldInput;
+    use signing_integrity::Held;
+    let ours = dna_with(&[(ZOME, "signing_coordinator.wasm")]).await;
+    let hostile = dna_with(&[(ZOME, "signing_coordinator.wasm"), ("hostile", "signing_hostile_test.wasm")]).await;
+    let mut conductor = SweetConductor::standard().await;
+    let alice = conductor.setup_app("alice", [&ours]).await.unwrap().into_cells().remove(0);
+    let node = conductor.setup_app("node", [&hostile]).await.unwrap().into_cells().remove(0);
+    let (az, nz, nh) = (alice.zome(ZOME), node.zome(ZOME), node.zome("hostile"));
+    let now = || SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64;
+
+    let before = now();
+    let sig: ActionHash = conductor.call(&az, "sign_and_create", sign_input(3)).await;
+    let other: ActionHash = conductor.call(&az, "sign_and_create", sign_input(4)).await;
+
+    // A node holds both (given twice and out of order), and the signer files the link.
+    let held: ActionHash = conductor.call(&nz, "hold", vec![other.clone(), sig.clone(), other.clone()]).await;
+    let _: ActionHash = conductor.call(&az, "file_held", FileHeldInput { record: sig.clone(), held: held.clone() }).await;
+    let _: ActionHash = conductor.call(&az, "file_held", FileHeldInput { record: sig.clone(), held: held.clone() }).await;
+    let found: Vec<Record> = conductor.call(&az, "get_held_for_record", sig.clone()).await;
+    assert_eq!(found.len(), 1, "one held record, linked twice, is one word");
+    assert_eq!(found[0].action().author(), node.agent_pubkey(), "the word is the node's, not the signer's");
+    let said: Held = found[0].entry().to_app_option().unwrap().unwrap();
+    assert_eq!(said.records.len(), 2);
+    assert!(said.records[0] < said.records[1]);
+    assert!(said.held_at >= before && said.held_at <= now());
+    let none: Vec<Record> = conductor.call(&az, "get_held_for_record", other.clone()).await;
+    assert!(none.is_empty(), "a record nobody linked has no held record to show");
+
+    async fn refused<I: serde::Serialize + std::fmt::Debug>(conductor: &SweetConductor, zome: &SweetZome, f: &str, input: I, expect: &str) {
+        let r: Result<ActionHash, _> = conductor.call_fallible(zome, f, input).await;
+        let e = format!("{:?}", r.expect_err(f));
+        assert!(e.contains(expect), "{f}: expected \"{expect}\", got {e}");
+    }
+    let (low, high) = if sig < other { (sig.clone(), other.clone()) } else { (other.clone(), sig.clone()) };
+    // A time that is not the writer's own clock now: an hour back, an hour on.
+    for at in [now() - 3_600_000, now() + 3_600_000, 0] {
+        refused(&conductor, &nh, "write_held", Held { held_at: at, records: vec![low.clone()] }, "within ten minutes").await;
+    }
+    refused(&conductor, &nh, "write_held", Held { held_at: now(), records: vec![] }, "1 to 512").await;
+    refused(&conductor, &nh, "write_held", Held { held_at: now(), records: vec![high.clone(), low.clone()] }, "ascending order").await;
+    refused(&conductor, &nh, "write_held", Held { held_at: now(), records: vec![low.clone(), low.clone()] }, "ascending order").await;
+    // A record pointed at a held record that does not list it, or at something that is no held record.
+    let only_other: ActionHash = conductor.call(&nz, "hold", vec![other.clone()]).await;
+    refused(&conductor, &nh, "link_held", (sig.clone(), only_other.clone()), "that lists it").await;
+    refused(&conductor, &nh, "link_held", (sig.clone(), other.clone()), "that lists it").await;
+    // A held record is never changed or taken away.
+    refused(&conductor, &nh, "update_held", (held.clone(), Held { held_at: now(), records: vec![low.clone()] }), "Only a thumbnail is updated").await;
+    refused(&conductor, &nh, "delete_record", held.clone(), "never deleted").await;
+}
