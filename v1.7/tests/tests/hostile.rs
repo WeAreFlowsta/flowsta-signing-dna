@@ -162,3 +162,46 @@ async fn a_strangers_seals_are_refused() {
     assert_eq!(found[0].action().author(), &alice_key);
     assert_eq!(found[0].action_address(), &alices);
 }
+
+#[derive(serde::Serialize, Debug)]
+struct DisguisedSignatureInput {
+    own_signature: ActionHash,
+    file_hash: Vec<u8>,
+    signer: AgentPubKey,
+}
+
+/// A record is read as the kind it was written as. Without that, a
+/// stranger writes a revocation of a signature of their own that also holds
+/// a signature record's fields, naming someone else as the signer of any
+/// file, and files it where signatures are read: the revocation rules pass,
+/// and nobody checked the 64 bytes it calls a signature.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_is_made_the_signer_of_a_file_by_a_record_of_another_kind() {
+    let ours = dna_with(&[(ZOME, "signing_coordinator.wasm")]).await;
+    let hostile = dna_with(&[(ZOME, "signing_coordinator.wasm"), ("hostile", "signing_hostile_test.wasm")]).await;
+    let mut conductor = SweetConductor::standard().await;
+    let alice = conductor.setup_app("alice", [&ours]).await.unwrap().into_cells().remove(0);
+    let mallory = conductor.setup_app("mallory", [&hostile]).await.unwrap().into_cells().remove(0);
+    let (az, mz, mh) = (alice.zome(ZOME), mallory.zome(ZOME), mallory.zome("hostile"));
+    let alice_key = alice.agent_pubkey().clone();
+    let own: ActionHash = conductor.call(&mz, "sign_and_create", sign_input(8)).await;
+    let file = vec![5u8; 32];
+
+    let disguise = || DisguisedSignatureInput { own_signature: own.clone(), file_hash: file.clone(), signer: alice_key.clone() };
+    for link in ["none", "file", "agent"] {
+        let r: Result<ActionHash, _> = conductor.call_fallible(&mh, "disguised_signature", (disguise(), link.to_string())).await;
+        assert!(r.is_err(), "a revocation holding a signature's fields was written and filed ({link}): {r:?}");
+    }
+    // An honest revocation of the stranger's own signature, filed as a
+    // signature of a file, as a thumbnail; a signature filed as a revocation.
+    let revocation: ActionHash = conductor.call(&mz, "revoke_signature", signing_coordinator::RevokeInput { signature_action: own.clone(), reason: None }).await;
+    for (base, target, kind) in [(None, revocation.clone(), "file"), (Some(own.clone()), revocation.clone(), "thumbnail"), (Some(own.clone()), own.clone(), "revocation")] {
+        let r: Result<ActionHash, _> = conductor.call_fallible(&mh, "link_as", (file.clone(), base, target, kind.to_string())).await;
+        assert!(r.is_err(), "a record of one kind was filed as another ({kind}): {r:?}");
+    }
+
+    let found: Vec<Record> = conductor.call(&az, "get_signatures_for_hash", file.clone()).await;
+    assert!(found.is_empty(), "the file reads as signed: {found:?}");
+    let history: Vec<Record> = conductor.call(&az, "get_signatures_for_agent", alice_key.clone()).await;
+    assert!(history.is_empty(), "alice's history holds a record she never wrote");
+}

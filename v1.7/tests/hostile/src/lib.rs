@@ -194,3 +194,71 @@ pub fn update_seal(input: SealLinkInput) -> ExternResult<ActionHash> {
 pub fn remove_seal_links(root: Vec<u8>) -> ExternResult<u32> {
     remove_all(file_hash_base(&root).into(), LinkTypes::SealRootToSeal)
 }
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct DisguisedSignatureInput {
+    /// A signature the caller made itself (a revocation has to name one).
+    pub own_signature: ActionHash,
+    pub file_hash: Vec<u8>,
+    /// Who the forged signature claims signed.
+    pub signer: AgentPubKey,
+}
+
+/// A revocation's fields and a signature's fields in one entry.
+#[derive(Serialize, Deserialize, Debug)]
+struct RevocationThatLooksLikeASignature {
+    signature_action: ActionHash,
+    revoked_at: i64,
+    reason: Option<String>,
+    file_hash: Vec<u8>,
+    signature: Vec<u8>,
+    signer: AgentPubKey,
+    signed_at: i64,
+}
+
+/// A record declared as a revocation (of the caller's own signature, so
+/// the revocation rules pass) that also holds a signature record's fields:
+/// someone else as the signer of a file, with 64 bytes nobody signed. Then
+/// filed where signatures are read from. `link` is `none` to stop at the
+/// record, `file` or `agent`.
+#[hdk_extern]
+pub fn disguised_signature(input: (DisguisedSignatureInput, String)) -> ExternResult<ActionHash> {
+    let (input, link) = input;
+    let now = now_ms()?;
+    let disguise = RevocationThatLooksLikeASignature {
+        signature_action: input.own_signature,
+        revoked_at: now,
+        reason: None,
+        file_hash: input.file_hash.clone(),
+        signature: vec![9; 64],
+        signer: input.signer.clone(),
+        signed_at: now,
+    };
+    let bytes = holochain_serialized_bytes::encode(&disguise).map_err(|e| wasm_error!(e))?;
+    let scoped = ScopedEntryDefIndex::try_from(UnitEntryTypes::RevocationEntry)?;
+    let hash = create(CreateInput::new(
+        EntryDefLocation::app(scoped.zome_index, scoped.zome_type),
+        EntryVisibility::Public,
+        Entry::App(AppEntryBytes(SerializedBytes::from(UnsafeBytes::from(bytes)))),
+        ChainTopOrdering::default(),
+    ))?;
+    match link.as_str() {
+        "file" => create_link(file_base(&input.file_hash), hash.clone(), LinkTypes::FileHashToSignature, ())?,
+        "agent" => create_link(input.signer, hash.clone(), LinkTypes::AgentToSignature, ())?,
+        _ => return Ok(hash),
+    };
+    Ok(hash)
+}
+
+/// File an honest record where another kind is read: `kind` is `file`
+/// (a signature of this file), `revocation` or `thumbnail` (of the record
+/// `base` names).
+#[hdk_extern]
+pub fn link_as(input: (Vec<u8>, Option<ActionHash>, ActionHash, String)) -> ExternResult<ActionHash> {
+    let (file_hash, base, target, kind) = input;
+    match kind.as_str() {
+        "file" => create_link(file_base(&file_hash), target, LinkTypes::FileHashToSignature, ()),
+        "revocation" => create_link(base.ok_or(wasm_error!("no base"))?, target, LinkTypes::SignatureToRevocation, ()),
+        _ => create_link(base.ok_or(wasm_error!("no base"))?, target, LinkTypes::SignatureToThumbnail, ()),
+    }
+}

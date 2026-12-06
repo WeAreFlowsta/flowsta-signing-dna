@@ -498,7 +498,7 @@ pub fn get_seals_for_root(root: Vec<u8>) -> ExternResult<Vec<Record>> {
     let records = kept_targets(file_hash_base(&root), LinkTypes::SealRootToSeal, GetStrategy::default(), GetOptions::default())?;
     Ok(records
         .into_iter()
-        .filter(|r| r.entry().to_app_option::<Seal>().ok().flatten().is_some_and(|seal| seal.root == root))
+        .filter(|r| typed::<Seal>(r, UnitEntryTypes::Seal).ok().flatten().is_some_and(|seal| seal.root == root))
         .collect())
 }
 

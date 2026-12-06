@@ -80,6 +80,7 @@ pub struct CarriedFrom {
 /// reversed to derive file contents.
 #[hdk_entry_helper]
 #[derive(Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct SignatureRecord {
     /// SHA-256 hash of the file content (exactly 32 bytes)
     pub file_hash: Vec<u8>,
@@ -140,6 +141,7 @@ pub struct SignatureRecord {
 /// audio: waveform, documents: first page). Users can replace with a custom thumbnail.
 #[hdk_entry_helper]
 #[derive(Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct SignatureThumbnail {
     /// ActionHash of the SignatureRecord this thumbnail belongs to (on this network)
     pub signature_action: ActionHash,
@@ -161,6 +163,7 @@ pub struct SignatureThumbnail {
 /// wrote the original).
 #[hdk_entry_helper]
 #[derive(Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct RevocationEntry {
     /// ActionHash of the original SignatureRecord creation action (on this network)
     pub signature_action: ActionHash,
@@ -183,6 +186,7 @@ pub struct RevocationEntry {
 /// the root, to whoever they choose.
 #[hdk_entry_helper]
 #[derive(Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Seal {
     /// The root of a hash tree of one or more sealed things (exactly 32 bytes).
     pub root: Vec<u8>,
@@ -655,11 +659,31 @@ impl SignatureRecord {
     }
 }
 
+/// A record's entry as the kind it was written as: `None` when the record
+/// did not write an entry of exactly this kind in this zome, whatever its
+/// bytes would decode to. A record of one kind is never read as another.
+pub fn typed<T>(record: &Record, kind: UnitEntryTypes) -> ExternResult<Option<T>>
+where
+    T: TryFrom<SerializedBytes, Error = SerializedBytesError>,
+{
+    let entry_type = match &record.action().data {
+        ActionData::Create(create) => &create.entry_type,
+        ActionData::Update(update) => &update.entry_type,
+        _ => return Ok(None),
+    };
+    let EntryType::App(def) = entry_type else { return Ok(None) };
+    let scoped = ScopedEntryDefIndex::try_from(kind)?;
+    if def.zome_index != scoped.zome_index || def.entry_index != scoped.zome_type {
+        return Ok(None);
+    }
+    Ok(record.entry().to_app_option::<T>().ok().flatten())
+}
+
 /// The signature record `signature_action` names here.
 fn signature_here(signature_action: &ActionHash) -> ExternResult<Option<(AgentPubKey, SignatureRecord)>> {
     let record = must_get_valid_record(signature_action.clone())?;
     let author = record.action().author().clone();
-    Ok(record.entry().to_app_option::<SignatureRecord>().ok().flatten().map(|s| (author, s)))
+    Ok(typed::<SignatureRecord>(&record, UnitEntryTypes::SignatureRecord)?.map(|s| (author, s)))
 }
 
 /// Whether the copy here (`copy`) of a signature is the one a carried
@@ -678,45 +702,77 @@ fn invalid(reason: impl Into<String>) -> ExternResult<ValidateCallbackResult> {
 #[cfg_attr(not(feature = "integrity"), hdk_extern)]
 pub fn validate(op: Op) -> ExternResult<ValidateCallbackResult> {
     match op.flattened::<EntryTypes, LinkTypes>()? {
-        FlatOp::CreateEntry(op_entry) => match op_entry {
-            OpEntry::CreateEntry { app_entry, action } => {
-                let author = action.author().clone();
-                match app_entry {
-                    EntryTypes::SignatureRecord(entry) => validate_signature_record(&entry, &author),
-                    EntryTypes::RevocationEntry(entry) => validate_revocation_entry(&entry, &author),
-                    EntryTypes::SignatureThumbnail(entry) => validate_signature_thumbnail(&entry, &author),
-                    EntryTypes::Seal(entry) => validate_seal(&entry, &author, action.timestamp()),
-                }
-            }
-            OpEntry::UpdateEntry { app_entry, action, .. } => match app_entry {
-                EntryTypes::SignatureThumbnail(entry) => {
-                    let author = action.author().clone();
-                    if entry.carried_from.is_some() {
-                        return invalid("A carried thumbnail is written new, not as an update");
-                    }
-                    validate_signature_thumbnail(&entry, &author)
-                }
-                _ => invalid("Only a thumbnail is updated"),
-            },
-            _ => Ok(ValidateCallbackResult::Valid),
-        },
+        // The same rules where the entry is stored and where the record is.
+        FlatOp::CreateEntry(OpEntry::CreateEntry { app_entry, action }) => validate_created(&app_entry, action.author(), action.timestamp()),
+        FlatOp::CreateRecord(OpRecord::CreateEntry { app_entry, action }) => validate_created(&app_entry, action.author(), action.timestamp()),
+        FlatOp::CreateEntry(OpEntry::UpdateEntry { app_entry, action, .. }) => validate_updated(&app_entry, &action.data.original_action_address, action.author()),
+        FlatOp::CreateRecord(OpRecord::UpdateEntry { app_entry, action, .. }) => validate_updated(&app_entry, &action.data.original_action_address, action.author()),
         // An update's original side: a thumbnail, by its own author.
-        FlatOp::Update(OpUpdate::Entry { action, .. }) | FlatOp::CreateRecord(OpRecord::UpdateEntry { action, .. }) => {
-            let original = must_get_valid_record(action.data.original_action_address.clone())?;
-            let is_thumbnail = original.entry().to_app_option::<SignatureThumbnail>().ok().flatten().is_some();
-            if !is_thumbnail {
-                return invalid("Only a thumbnail is updated");
-            }
-            if original.action().author() != action.author() {
-                return invalid("Only a thumbnail's author updates it");
-            }
-            Ok(ValidateCallbackResult::Valid)
-        }
-        FlatOp::Delete(_) | FlatOp::CreateRecord(OpRecord::DeleteEntry { .. }) => invalid("Records here are never deleted"),
+        FlatOp::Update(OpUpdate::Entry { action, .. }) => validate_update_of(&action.data.original_action_address, action.author()),
+        FlatOp::Update(OpUpdate::PrivateEntry { .. }) | FlatOp::CreateRecord(OpRecord::UpdatePrivateEntry { .. }) => invalid("Only a thumbnail is updated"),
+        // Every record here is public.
+        FlatOp::CreateRecord(OpRecord::CreatePrivateEntry { .. }) => invalid("Records here are public"),
+
+        // A delete of something that is not this zome's (a capability
+        // grant) is not ours to refuse.
+        FlatOp::Delete(OpDelete { action }) => validate_delete(&action.data.deletes_address),
+        FlatOp::CreateRecord(OpRecord::DeleteEntry { action }) => validate_delete(&action.data.deletes_address),
+
         FlatOp::Link(OpLink::CreateLink { link_type, action }) => {
             validate_create_link(&link_type, &action.data.base_address, &action.data.target_address, action.author())
         }
+        FlatOp::CreateRecord(OpRecord::CreateLink { link_type, action }) => {
+            validate_create_link(&link_type, &action.data.base_address, &action.data.target_address, action.author())
+        }
         FlatOp::Link(OpLink::DeleteLink { .. }) => invalid("Links here are never removed"),
+        FlatOp::CreateRecord(OpRecord::DeleteLink { action }) => match &must_get_action(action.data.link_add_address.clone())?.action().data {
+            ActionData::CreateLink(link) if link.zome_index == zome_info()?.id => invalid("Links here are never removed"),
+            _ => Ok(ValidateCallbackResult::Valid),
+        },
+        _ => Ok(ValidateCallbackResult::Valid),
+    }
+}
+
+fn validate_created(entry: &EntryTypes, author: &AgentPubKey, at: Timestamp) -> ExternResult<ValidateCallbackResult> {
+    match entry {
+        EntryTypes::SignatureRecord(entry) => validate_signature_record(entry, author),
+        EntryTypes::RevocationEntry(entry) => validate_revocation_entry(entry, author),
+        EntryTypes::SignatureThumbnail(entry) => validate_signature_thumbnail(entry, author),
+        EntryTypes::Seal(entry) => validate_seal(entry, author, at),
+    }
+}
+
+/// An update: a thumbnail that is not carried, replacing a thumbnail of
+/// the same author.
+fn validate_updated(entry: &EntryTypes, original: &ActionHash, author: &AgentPubKey) -> ExternResult<ValidateCallbackResult> {
+    let EntryTypes::SignatureThumbnail(entry) = entry else {
+        return invalid("Only a thumbnail is updated");
+    };
+    if entry.carried_from.is_some() {
+        return invalid("A carried thumbnail is written new, not as an update");
+    }
+    match validate_update_of(original, author)? {
+        ValidateCallbackResult::Valid => validate_signature_thumbnail(entry, author),
+        other => Ok(other),
+    }
+}
+
+fn validate_update_of(original: &ActionHash, author: &AgentPubKey) -> ExternResult<ValidateCallbackResult> {
+    let original = must_get_valid_record(original.clone())?;
+    if typed::<SignatureThumbnail>(&original, UnitEntryTypes::SignatureThumbnail)?.is_none() {
+        return invalid("Only a thumbnail is updated");
+    }
+    if original.action().author() != author {
+        return invalid("Only a thumbnail's author updates it");
+    }
+    Ok(ValidateCallbackResult::Valid)
+}
+
+fn validate_delete(deleted: &ActionHash) -> ExternResult<ValidateCallbackResult> {
+    match &must_get_action(deleted.clone())?.action().data {
+        ActionData::Create(CreateData { entry_type: EntryType::App(def), .. }) | ActionData::Update(UpdateData { entry_type: EntryType::App(def), .. }) if def.zome_index == zome_info()?.id => {
+            invalid("Records here are never deleted")
+        }
         _ => Ok(ValidateCallbackResult::Valid),
     }
 }
@@ -970,48 +1026,23 @@ fn validate_create_link(link_type: &LinkTypes, base: &AnyLinkableHash, target: &
     if record.action().author() != author {
         return invalid("A record is filed by its own author");
     }
-    let entry = record.entry();
     let from = |b: AnyLinkableHash| *base == b;
+    let signature = || typed::<SignatureRecord>(&record, UnitEntryTypes::SignatureRecord);
     let ok = match link_type {
-        LinkTypes::FileHashToSignature => entry
-            .to_app_option::<SignatureRecord>()
-            .ok()
-            .flatten()
-            .is_some_and(|s| from(file_hash_base(&s.file_hash).into())),
-        LinkTypes::AgentToSignature => entry
-            .to_app_option::<SignatureRecord>()
-            .ok()
-            .flatten()
-            .is_some_and(|s| from(AgentPubKey::from_raw_32(s.signer.get_raw_32().to_vec()).into())),
-        LinkTypes::PerceptualBandToSignature => entry
-            .to_app_option::<SignatureRecord>()
-            .ok()
-            .flatten()
-            .and_then(|s| s.perceptual_hash)
-            .is_some_and(|p| p.bands.iter().any(|b| from(band_base(b).into()))),
-        LinkTypes::SignatureToRevocation => entry
-            .to_app_option::<RevocationEntry>()
-            .ok()
-            .flatten()
-            .is_some_and(|r| from(r.signature_action.into())),
-        LinkTypes::SignatureToThumbnail => entry
-            .to_app_option::<SignatureThumbnail>()
-            .ok()
-            .flatten()
-            .is_some_and(|t| from(t.signature_action.into())),
-        LinkTypes::SealRootToSeal => entry
-            .to_app_option::<Seal>()
-            .ok()
-            .flatten()
-            .is_some_and(|seal| from(file_hash_base(&seal.root).into())),
+        LinkTypes::FileHashToSignature => signature()?.is_some_and(|s| from(file_hash_base(&s.file_hash).into())),
+        LinkTypes::AgentToSignature => signature()?.is_some_and(|s| from(AgentPubKey::from_raw_32(s.signer.get_raw_32().to_vec()).into())),
+        LinkTypes::PerceptualBandToSignature => signature()?.and_then(|s| s.perceptual_hash).is_some_and(|p| p.bands.iter().any(|b| from(band_base(b).into()))),
+        LinkTypes::SignatureToRevocation => typed::<RevocationEntry>(&record, UnitEntryTypes::RevocationEntry)?.is_some_and(|r| from(r.signature_action.into())),
+        LinkTypes::SignatureToThumbnail => typed::<SignatureThumbnail>(&record, UnitEntryTypes::SignatureThumbnail)?.is_some_and(|t| from(t.signature_action.into())),
+        LinkTypes::SealRootToSeal => typed::<Seal>(&record, UnitEntryTypes::Seal)?.is_some_and(|seal| from(file_hash_base(&seal.root).into())),
         LinkTypes::CarriedIndex => {
-            let carried = entry
-                .to_app_option::<SignatureRecord>()
-                .ok()
-                .flatten()
-                .and_then(|s| s.carried_from)
-                .or_else(|| entry.to_app_option::<RevocationEntry>().ok().flatten().and_then(|r| r.carried_from))
-                .or_else(|| entry.to_app_option::<SignatureThumbnail>().ok().flatten().and_then(|t| t.carried_from));
+            let carried = match signature()?.map(|s| s.carried_from) {
+                Some(c) => c,
+                None => match typed::<RevocationEntry>(&record, UnitEntryTypes::RevocationEntry)?.map(|r| r.carried_from) {
+                    Some(c) => c,
+                    None => typed::<SignatureThumbnail>(&record, UnitEntryTypes::SignatureThumbnail)?.and_then(|t| t.carried_from),
+                },
+            };
             carried.is_some_and(|c| from(carried_base(&c.original_action_hash).into()))
         }
     };
