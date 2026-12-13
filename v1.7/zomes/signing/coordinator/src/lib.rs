@@ -516,12 +516,24 @@ pub fn hold(records: Vec<ActionHash>) -> ExternResult<ActionHash> {
         return Err(wasm_error!(format!("hold takes 1 to {HELD_MAX} records")));
     }
     for hash in &records {
-        if get(hash.clone(), GetOptions::default())?.is_none() {
+        if !here_and_valid(hash) {
             return Err(wasm_error!("a record to hold is not held here"));
         }
     }
     let held = Held { held_at: sys_time()?.as_millis(), records };
     create_entry(&EntryZomes::IntegritySigning(EntryTypes::Held(held)))
+}
+
+/// True when this agent's own store has the record and has found it
+/// valid. Never asked of the network: a record fetched for the asking
+/// would be one this agent has not checked, and a word given for it
+/// would say more than this agent knows. A record that failed its
+/// checks, or is still waiting for them, is not here.
+fn here_and_valid(hash: &ActionHash) -> bool {
+    matches!(
+        get_details(hash.clone(), GetOptions::local()),
+        Ok(Some(Details::Record(details))) if details.validation_status == ValidationStatus::Valid
+    )
 }
 
 /// The most held records one lookup returns.
@@ -569,9 +581,11 @@ pub fn get_held_for_record(record: ActionHash) -> ExternResult<Vec<Record>> {
 // files the link to it. Nothing here makes a node's word count: a reader
 // decides whose it believes.
 
-/// Hold those of these records that are here and valid, and say which.
-/// For the program that runs a node: one it was asked for and does not
-/// have yet waits for a later round, and does not stop the rest.
+/// Hold those of these records that are in this agent's own store and
+/// found valid there, and say which. For the program that runs a node:
+/// one it was asked for and does not have yet waits for a later round,
+/// and does not stop the rest. A node that stores only part of the
+/// network holds only what falls in its part.
 #[hdk_extern]
 pub fn hold_those_here(records: Vec<ActionHash>) -> ExternResult<Option<(ActionHash, Vec<ActionHash>)>> {
     let mut records = records;
@@ -580,12 +594,7 @@ pub fn hold_those_here(records: Vec<ActionHash>) -> ExternResult<Option<(ActionH
     if records.len() > HELD_MAX {
         return Err(wasm_error!(format!("hold_those_here takes up to {HELD_MAX} records")));
     }
-    let mut here = Vec::new();
-    for hash in records {
-        if get(hash.clone(), GetOptions::default())?.is_some() {
-            here.push(hash);
-        }
-    }
+    let here: Vec<ActionHash> = records.into_iter().filter(here_and_valid).collect();
     if here.is_empty() {
         return Ok(None);
     }
@@ -601,7 +610,8 @@ pub struct HeldByInput {
     pub node: AgentPubKey,
     pub record: ActionHash,
     /// Unix milliseconds: held records older than this are not read. The
-    /// asker gives a time a little before it first asked.
+    /// asker gives a time a little before the record itself was written
+    /// (never the time it asked: someone else may have asked first).
     pub since: i64,
 }
 
@@ -613,7 +623,18 @@ pub fn held_by(input: HeldByInput) -> ExternResult<Option<(ActionHash, i64)>> {
     let held_type: EntryType = UnitEntryTypes::Held.try_into()?;
     let activity = get_agent_activity(input.node.clone(), ChainQueryFilter::new().entry_type(held_type), ActivityRequest::Full, GetOptions::default())?;
     let mut found = None;
-    for (_, hash) in activity.valid_activity.into_iter().rev().take(HELD_SEARCH_MAX) {
+    // Each hash once before the cap, so a list padded with repeats reads
+    // as far back as an honest one.
+    let mut hashes: Vec<ActionHash> = Vec::new();
+    for (_, hash) in activity.valid_activity.into_iter().rev() {
+        if !hashes.contains(&hash) {
+            hashes.push(hash);
+        }
+        if hashes.len() == HELD_SEARCH_MAX {
+            break;
+        }
+    }
+    for hash in hashes {
         let Some(record) = get(hash.clone(), GetOptions::default())? else { continue };
         if record.action().author() != &input.node {
             continue;
