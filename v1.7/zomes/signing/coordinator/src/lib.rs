@@ -505,8 +505,8 @@ pub fn get_seals_for_root(root: Vec<u8>) -> ExternResult<Vec<Record>> {
 // ── Held ────────────────────────────────────────────────────────────
 
 /// Write this agent's word that it holds these records now. Each is read
-/// first, so the word is only given for a record this agent has and finds
-/// valid. Records are listed in order, each once.
+/// first from this agent's own store, so the word is only given for a
+/// record it has and has not refused. Records are listed in order, each once.
 #[hdk_extern]
 pub fn hold(records: Vec<ActionHash>) -> ExternResult<ActionHash> {
     let mut records = records;
@@ -516,12 +516,30 @@ pub fn hold(records: Vec<ActionHash>) -> ExternResult<ActionHash> {
         return Err(wasm_error!(format!("hold takes 1 to {HELD_MAX} records")));
     }
     for hash in &records {
-        if get(hash.clone(), GetOptions::default())?.is_none() {
+        if !here_and_not_refused(hash) {
             return Err(wasm_error!("a record to hold is not held here"));
         }
     }
     let held = Held { held_at: sys_time()?.as_millis(), records };
     create_entry(&EntryZomes::IntegritySigning(EntryTypes::Held(held)))
+}
+
+/// True when this agent's own store has the record and has not refused
+/// it. Never asked of the network: a word is for what is here. A record
+/// this agent's own checks refused, or that is still waiting for them,
+/// is not here.
+///
+/// What this does not say: that this agent ran the network's rules on
+/// the record itself. A record a peer handed over while another was
+/// being checked sits in the same store with its author's signature
+/// checked and nothing more. So a held record is a word on *when*, never
+/// on *whether*: a reader starts from a record it has checked by the
+/// rules itself, and asks only the time of this.
+fn here_and_not_refused(hash: &ActionHash) -> bool {
+    matches!(
+        get_details(hash.clone(), GetOptions::local()),
+        Ok(Some(Details::Record(details))) if details.validation_status == ValidationStatus::Valid
+    )
 }
 
 /// The most held records one lookup returns.
@@ -556,6 +574,86 @@ pub fn get_held_for_record(record: ActionHash) -> ExternResult<Vec<Record>> {
         })
         .take(HELD_READ_MAX)
         .collect())
+}
+
+// ── A node's word ───────────────────────────────────────────────────
+//
+// A record's own time is its writer's clock. A peer that is always on
+// (a node) gives its word that it held the record by a time of its own.
+// The writer asks the node with a direct signal (the conductor carries
+// it; no function here is involved), the program that runs the node
+// collects what it was asked and writes one `Held` for the lot every ten
+// minutes, and the writer finds that record on the node's chain and
+// files the link to it. Nothing here makes a node's word count: a reader
+// decides whose it believes.
+
+/// Hold those of these records that are in this agent's own store and
+/// not refused there, and say which. For the program that runs a node:
+/// one it was asked for and does not have yet waits for a later round,
+/// and does not stop the rest. A node that stores only part of the
+/// network holds only what falls in its part.
+#[hdk_extern]
+pub fn hold_those_here(records: Vec<ActionHash>) -> ExternResult<Option<(ActionHash, Vec<ActionHash>)>> {
+    let mut records = records;
+    records.sort();
+    records.dedup();
+    if records.len() > HELD_MAX {
+        return Err(wasm_error!(format!("hold_those_here takes up to {HELD_MAX} records")));
+    }
+    let here: Vec<ActionHash> = records.into_iter().filter(here_and_not_refused).collect();
+    if here.is_empty() {
+        return Ok(None);
+    }
+    let held = Held { held_at: sys_time()?.as_millis(), records: here.clone() };
+    Ok(Some((create_entry(&EntryZomes::IntegritySigning(EntryTypes::Held(held)))?, here)))
+}
+
+/// The most of a node's held records one search reads.
+const HELD_SEARCH_MAX: usize = 200;
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct HeldByInput {
+    pub node: AgentPubKey,
+    pub record: ActionHash,
+    /// Unix milliseconds: held records older than this are not read. The
+    /// asker gives a time a little before the record itself was written
+    /// (never the time it asked: someone else may have asked first).
+    pub since: i64,
+}
+
+/// The earliest held record on a node's chain, at or after `since`, that
+/// lists this record: its hash, to file with [`file_held`], and its time.
+/// Read from the node's own chain as the network holds it, newest first.
+#[hdk_extern]
+pub fn held_by(input: HeldByInput) -> ExternResult<Option<(ActionHash, i64)>> {
+    let held_type: EntryType = UnitEntryTypes::Held.try_into()?;
+    let activity = get_agent_activity(input.node.clone(), ChainQueryFilter::new().entry_type(held_type), ActivityRequest::Full, GetOptions::default())?;
+    let mut found = None;
+    // Each hash once before the cap, so a list padded with repeats reads
+    // as far back as an honest one.
+    let mut hashes: Vec<ActionHash> = Vec::new();
+    for (_, hash) in activity.valid_activity.into_iter().rev() {
+        if !hashes.contains(&hash) {
+            hashes.push(hash);
+        }
+        if hashes.len() == HELD_SEARCH_MAX {
+            break;
+        }
+    }
+    for hash in hashes {
+        let Some(record) = get(hash.clone(), GetOptions::default())? else { continue };
+        if record.action().author() != &input.node {
+            continue;
+        }
+        let Some(held) = typed::<Held>(&record, UnitEntryTypes::Held)? else { continue };
+        if held.held_at < input.since {
+            break;
+        }
+        if held.records.contains(&input.record) {
+            found = Some((hash, held.held_at));
+        }
+    }
+    Ok(found)
 }
 
 /// The seals this agent wrote, from its own chain (a local read).

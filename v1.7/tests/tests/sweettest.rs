@@ -12,10 +12,10 @@
 use holochain::prelude::*;
 use holochain::sweettest::*;
 use signing_coordinator::{
-    CarryRevocationInput, CarrySignatureInput, CarryThumbnailInput, Original, RevokeInput, SetThumbnailInput,
-    SealInput, SignAndCreateInput,
+    CarryRevocationInput, CarrySignatureInput, CarryThumbnailInput, FileHeldInput, HeldByInput, Original, RevokeInput,
+    SetThumbnailInput, SealInput, SignAndCreateInput,
 };
-use signing_integrity::{register_statement, seal_statement, RevocationEntry, Seal, SealCertificate, SignatureRecord};
+use signing_integrity::{register_statement, seal_statement, Held, RevocationEntry, Seal, SealCertificate, SignatureRecord};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -624,4 +624,57 @@ async fn seals() {
     // A root nobody sealed.
     let found: Vec<Record> = conductors[1].call(&rz, "get_seals_for_root", vec![1u8; 32]).await;
     assert!(found.is_empty());
+}
+
+// ── v1.7: a node's word on a record ──────────────────────────────────
+
+/// A node holds what it has of what it was asked, and the asker finds the
+/// node's held record on the node's chain and files the link to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_holds_what_it_was_asked_and_the_asker_finds_it() {
+    let v17 = shipped_coordinator().await;
+    let mut conductors = SweetConductorBatch::standard(2).await;
+    let device = conductors[0].setup_app("signing17", [&v17]).await.unwrap().into_cells().remove(0);
+    let node = conductors[1].setup_app("signing17", [&v17]).await.unwrap().into_cells().remove(0);
+    conductors.exchange_peer_info().await;
+    let (dz, nz) = (device.zome(ZOME), node.zome(ZOME));
+    let node_key = node.agent_pubkey().clone();
+    let before = now_ms() - 60_000;
+
+    let signed: ActionHash = conductors[0].call(&dz, "sign_and_create", sign_input(41)).await;
+    let later: ActionHash = conductors[0].call(&dz, "sign_and_create", sign_input(42)).await;
+    await_consistency([&device, &node]).await.expect("the signatures reach the node");
+
+    // Asked for one it has and one nobody has: it holds the one it has.
+    let nowhere = ActionHash::from_raw_36(vec![7u8; 36]);
+    let nothing: Option<(ActionHash, Vec<ActionHash>)> = conductors[1].call(&nz, "hold_those_here", vec![nowhere.clone()]).await;
+    assert!(nothing.is_none(), "nothing asked for is here, so nothing is written");
+    let (first, listed): (ActionHash, Vec<ActionHash>) = conductors[1].call::<_, Option<_>>(&nz, "hold_those_here", vec![nowhere.clone(), signed.clone(), signed.clone()]).await.expect("one is here");
+    assert_eq!(listed, vec![signed.clone()]);
+    // A later round holds both: the asker is given the earlier word.
+    let (second, _): (ActionHash, Vec<ActionHash>) = conductors[1].call::<_, Option<_>>(&nz, "hold_those_here", vec![signed.clone(), later.clone()]).await.expect("both are here");
+    await_consistency([&device, &node]).await.expect("the node's words reach the device");
+
+    let found: Option<(ActionHash, i64)> = conductors[0].call(&dz, "held_by", HeldByInput { node: node_key.clone(), record: signed.clone(), since: before }).await;
+    let (held, at) = found.expect("the node's word is found on its chain");
+    assert_eq!(held, first, "the earliest that lists it");
+    assert!(at >= before + 60_000 - 1_000 && at <= now_ms() + 1_000);
+    let found: Option<(ActionHash, i64)> = conductors[0].call(&dz, "held_by", HeldByInput { node: node_key.clone(), record: later.clone(), since: before }).await;
+    assert_eq!(found.map(|(hash, _)| hash), Some(second));
+    // Nothing from before the asker asked, nothing for a record never held, nothing from someone who held nothing.
+    let found: Option<(ActionHash, i64)> = conductors[0].call(&dz, "held_by", HeldByInput { node: node_key.clone(), record: signed.clone(), since: now_ms() + 60_000 }).await;
+    assert!(found.is_none());
+    let found: Option<(ActionHash, i64)> = conductors[0].call(&dz, "held_by", HeldByInput { node: node_key.clone(), record: nowhere, since: before }).await;
+    assert!(found.is_none());
+    let found: Option<(ActionHash, i64)> = conductors[0].call(&dz, "held_by", HeldByInput { node: device.agent_pubkey().clone(), record: signed.clone(), since: before }).await;
+    assert!(found.is_none());
+
+    // The asker files the link, and any reader finds whose word it is.
+    let _: ActionHash = conductors[0].call(&dz, "file_held", FileHeldInput { record: signed.clone(), held: held.clone() }).await;
+    await_consistency([&device, &node]).await.expect("the link reaches the node");
+    let words: Vec<Record> = conductors[1].call(&nz, "get_held_for_record", signed.clone()).await;
+    assert_eq!(words.len(), 1);
+    assert_eq!((words[0].action_address(), words[0].action().author()), (&held, &node_key));
+    let word: Held = decode(&words[0]);
+    assert_eq!((word.held_at, word.records), (at, vec![signed]));
 }
