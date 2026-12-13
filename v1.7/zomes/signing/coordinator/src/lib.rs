@@ -505,8 +505,8 @@ pub fn get_seals_for_root(root: Vec<u8>) -> ExternResult<Vec<Record>> {
 // ── Held ────────────────────────────────────────────────────────────
 
 /// Write this agent's word that it holds these records now. Each is read
-/// first, so the word is only given for a record this agent has and finds
-/// valid. Records are listed in order, each once.
+/// first from this agent's own store, so the word is only given for a
+/// record it has and has not refused. Records are listed in order, each once.
 #[hdk_extern]
 pub fn hold(records: Vec<ActionHash>) -> ExternResult<ActionHash> {
     let mut records = records;
@@ -516,7 +516,7 @@ pub fn hold(records: Vec<ActionHash>) -> ExternResult<ActionHash> {
         return Err(wasm_error!(format!("hold takes 1 to {HELD_MAX} records")));
     }
     for hash in &records {
-        if !here_and_valid(hash) {
+        if !here_and_not_refused(hash) {
             return Err(wasm_error!("a record to hold is not held here"));
         }
     }
@@ -524,12 +524,18 @@ pub fn hold(records: Vec<ActionHash>) -> ExternResult<ActionHash> {
     create_entry(&EntryZomes::IntegritySigning(EntryTypes::Held(held)))
 }
 
-/// True when this agent's own store has the record and has found it
-/// valid. Never asked of the network: a record fetched for the asking
-/// would be one this agent has not checked, and a word given for it
-/// would say more than this agent knows. A record that failed its
-/// checks, or is still waiting for them, is not here.
-fn here_and_valid(hash: &ActionHash) -> bool {
+/// True when this agent's own store has the record and has not refused
+/// it. Never asked of the network: a word is for what is here. A record
+/// this agent's own checks refused, or that is still waiting for them,
+/// is not here.
+///
+/// What this does not say: that this agent ran the network's rules on
+/// the record itself. A record a peer handed over while another was
+/// being checked sits in the same store with its author's signature
+/// checked and nothing more. So a held record is a word on *when*, never
+/// on *whether*: a reader starts from a record it has checked by the
+/// rules itself, and asks only the time of this.
+fn here_and_not_refused(hash: &ActionHash) -> bool {
     matches!(
         get_details(hash.clone(), GetOptions::local()),
         Ok(Some(Details::Record(details))) if details.validation_status == ValidationStatus::Valid
@@ -582,7 +588,7 @@ pub fn get_held_for_record(record: ActionHash) -> ExternResult<Vec<Record>> {
 // decides whose it believes.
 
 /// Hold those of these records that are in this agent's own store and
-/// found valid there, and say which. For the program that runs a node:
+/// not refused there, and say which. For the program that runs a node:
 /// one it was asked for and does not have yet waits for a later round,
 /// and does not stop the rest. A node that stores only part of the
 /// network holds only what falls in its part.
@@ -594,7 +600,7 @@ pub fn hold_those_here(records: Vec<ActionHash>) -> ExternResult<Option<(ActionH
     if records.len() > HELD_MAX {
         return Err(wasm_error!(format!("hold_those_here takes up to {HELD_MAX} records")));
     }
-    let here: Vec<ActionHash> = records.into_iter().filter(here_and_valid).collect();
+    let here: Vec<ActionHash> = records.into_iter().filter(here_and_not_refused).collect();
     if here.is_empty() {
         return Ok(None);
     }
